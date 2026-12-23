@@ -112,6 +112,19 @@ def fetch_hedged_margins(pairs):
     return out
 
 
+def add_trade_label(df):
+    """Add one readable 'Trade' column (both legs together) and put it first, next to ROI."""
+    df = df.copy()
+    label = "SELL " + df["Stock"] + " " + df["Strike"].map("{:g}".format) + " " + df["Type"]
+    if "Buy strike" in df.columns:
+        label = label + "  |  BUY " + df["Buy strike"].map("{:g}".format) + " " + df["Type"]
+    if "Expiry" in df.columns:
+        label = label + "  (" + df["Expiry"] + ")"
+    df["Trade"] = label
+    lead = ["Trade", "ROI %"]
+    return df[lead + [c for c in df.columns if c not in lead]]
+
+
 def with_retry(fn, arg, tries=3):
     """Call a Kite API function, retrying with a growing pause on temporary errors."""
     last = None
@@ -339,7 +352,7 @@ def run():
     c1.metric("Matches", len(df))
     c2.metric("Stocks", df["Stock"].nunique())
     c3.metric("Expiry", expiry.strftime("%d %b"))
-    show = df.drop(columns=["ts"])
+    show = add_trade_label(df.drop(columns=["ts"]))
 
     st.download_button(
         "Download as Excel",
@@ -511,7 +524,7 @@ def free_money():
         st.caption(f"Scanned at {res['time'].strftime('%H:%M:%S')} IST.")
         return
 
-    show = df.drop(columns=["ts"])
+    show = add_trade_label(df.drop(columns=["ts"]))
     st.download_button(
         "Download as Excel",
         data=to_excel(show),
