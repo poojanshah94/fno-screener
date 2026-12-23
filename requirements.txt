@@ -1,3 +1,4 @@
-streamlit>=1.37
+streamlit>=1.43
 kiteconnect
 pandas
+openpyxl
