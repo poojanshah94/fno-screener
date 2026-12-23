@@ -112,6 +112,46 @@ def fetch_hedged_margins(pairs):
     return out
 
 
+def with_retry(fn, arg, tries=3):
+    """Call a Kite API function, retrying with a growing pause on temporary errors."""
+    last = None
+    for attempt in range(tries):
+        try:
+            return fn(arg)
+        except Exception as e:
+            last = e
+            time.sleep(2 * (attempt + 1))
+    raise last
+
+
+def safe_ltp(keys, size=500):
+    out = {}
+    for i in range(0, len(keys), size):
+        out.update(with_retry(kite.ltp, keys[i:i + size]))
+    return out
+
+
+def safe_quote(keys, label=None, size=400):
+    """Fetch quotes in batches with retries. A batch that keeps failing is skipped with a warning."""
+    out, failed = {}, 0
+    nb = max(1, (len(keys) + size - 1) // size)
+    bar = st.progress(0.0, text=label) if label else None
+    for b, i in enumerate(range(0, len(keys), size), 1):
+        try:
+            out.update(with_retry(kite.quote, keys[i:i + size]))
+        except Exception:
+            failed += 1
+        if bar:
+            bar.progress(b / nb, text=f"{label} {b}/{nb}")
+        time.sleep(1.1)
+    if bar:
+        bar.empty()
+    if failed:
+        st.warning(f"{failed} of {nb} order-book requests failed even after retries, so results may be "
+                   "incomplete. Zerodha may be rate limiting. Wait a minute and try again.")
+    return out
+
+
 today = now_ist().date()
 inst = load_instruments(kite, today.isoformat())
 inst = inst[~inst["name"].isin(INDICES)]
@@ -150,9 +190,7 @@ def run():
 
     # spot prices
     keys = ["NSE:" + n for n in names]
-    spots = {}
-    for i in range(0, len(keys), 500):
-        spots.update(kite.ltp(keys[i:i + 500]))
+    spots = safe_ltp(keys)
     spot_map = {k[4:]: v["last_price"] for k, v in spots.items()}
     opts = opts[opts["name"].isin(spot_map)]
     opts["spot"] = opts["name"].map(spot_map)
@@ -173,11 +211,7 @@ def run():
 
     # market depth for every candidate (the SOLD option)
     qkeys = ["NFO:" + t for t in opts["tradingsymbol"]]
-    quotes = {}
-    with st.spinner(f"Fetching depth for {len(qkeys)} contracts..."):
-        for i in range(0, len(qkeys), 500):
-            quotes.update(kite.quote(qkeys[i:i + 500]))
-            time.sleep(1.1)
+    quotes = safe_quote(qkeys, label="Fetching depth...")
 
     rows = []
     for _, r in opts.iterrows():
@@ -244,12 +278,8 @@ def run():
             return
 
         # the bought leg is bought at the market, so use the best ask
-        hq = {}
         hkeys = ["NFO:" + t for t in tickers]
-        with st.spinner(f"Fetching depth for {len(hkeys)} buy-leg contracts..."):
-            for i in range(0, len(hkeys), 500):
-                hq.update(kite.quote(hkeys[i:i + 500]))
-                time.sleep(1.1)
+        hq = safe_quote(hkeys, label="Fetching buy-leg depth...")
 
         def best_ask(ts):
             d = hq.get("NFO:" + ts, {}).get("depth", {}).get("sell", [])
@@ -357,9 +387,7 @@ def scan_free_money(fm_exp, fm_dist, fm_lots, fm_min_credit, fm_cap, fm_search):
 
     names = sorted(chain_all["name"].unique())
     keys = ["NSE:" + n for n in names]
-    spots = {}
-    for i in range(0, len(keys), 500):
-        spots.update(kite.ltp(keys[i:i + 500]))
+    spots = safe_ltp(keys)
     spot_map = {k[4:]: v["last_price"] for k, v in spots.items()}
     chain_all = chain_all[chain_all["name"].isin(spot_map)].copy()
     chain_all["spot"] = chain_all["name"].map(spot_map)
@@ -370,14 +398,7 @@ def scan_free_money(fm_exp, fm_dist, fm_lots, fm_min_credit, fm_cap, fm_search):
     chain_all = chain_all[chain_all["dist"].between(-10, fm_dist[1])]
 
     qkeys = ["NFO:" + t for t in chain_all["tradingsymbol"]]
-    quotes = {}
-    nb = max(1, (len(qkeys) + 499) // 500)
-    bar = st.progress(0.0, text="Scanning order books...")
-    for b, i in enumerate(range(0, len(qkeys), 500), 1):
-        quotes.update(kite.quote(qkeys[i:i + 500]))
-        bar.progress(b / nb, text=f"Scanning order books... {b}/{nb}")
-        time.sleep(1.1)
-    bar.empty()
+    quotes = safe_quote(qkeys, label="Scanning order books...")
 
     live, recs = 0, []
     for (nm, tp, ex), g in chain_all.groupby(["name", "instrument_type", "expiry"]):
