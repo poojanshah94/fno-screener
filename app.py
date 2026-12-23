@@ -126,7 +126,7 @@ if view == "ROI screener":
             mode = st.radio("Trade type", list(MODES))
             hedge_gap = st.slider("Spread: strikes between the two legs", 1, 10, 2)
             d_lo, d_hi = st.slider("Distance of SOLD option from spot (% OTM)", 0, 100, (20, 100))
-            roi_lo, roi_hi = st.slider("ROI % (net credit / margin)", 0.0, 50.0, (1.0, 50.0), 0.5)
+            roi_lo, roi_hi = st.slider("ROI % (net credit / margin)", 0.0, 50.0, (1.0, 50.0), 0.05, format="%.2f")
             include_high = st.checkbox("Also show ROI above the upper limit (near-zero margin spreads)", value=True)
             min_lots = st.number_input("Min lots available at market", value=1, step=1)
             min_oi = st.number_input("Min OI of sold option (lots)", value=0, step=10)
