@@ -1,6 +1,7 @@
 import time
 from io import BytesIO
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 
@@ -12,6 +13,14 @@ apply_theme()
 INDICES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"}
 MARGIN_TTL = 1800  # seconds; margin per lot barely changes intraday
 
+MODES = {
+    "Naked (sell only)": [],
+    "Spread: sell near / buy far": ["credit"],
+    "Spread: buy near / sell far (net credit only)": ["inverse"],
+    "Both spreads": ["credit", "inverse"],
+}
+SPREAD_LABELS = {"credit": "Sell near / buy far", "inverse": "Buy near / sell far"}
+
 st.title("F&O option-selling screener")
 if not password_ok():
     st.stop()
@@ -19,9 +28,16 @@ kite = get_kite()
 if kite is None:
     st.stop()
 
+view = st.radio("View", ["ROI screener", "Free money"], horizontal=True, label_visibility="collapsed")
+
 
 @st.cache_resource
 def margin_cache():
+    return {}
+
+
+@st.cache_resource
+def hedge_margin_cache():
     return {}
 
 
@@ -39,7 +55,7 @@ def to_excel(df):
 
 
 def fetch_margins(items):
-    """SELL margin per lot from Kite's order margin API, cached for 30 min."""
+    """Naked SELL margin per lot from Kite's order margin API, cached for 30 min."""
     cache = margin_cache()
     now = time.time()
     todo = [i for i in items if i["ts"] not in cache or now - cache[i["ts"]][0] > MARGIN_TTL]
@@ -60,31 +76,76 @@ def fetch_margins(items):
     return {i["ts"]: cache[i["ts"]][1] for i in items if i["ts"] in cache}
 
 
+def fetch_hedged_margins(pairs):
+    """Margin for a sell leg + buy leg together (hedge benefit applied), cached 30 min."""
+    cache = hedge_margin_cache()
+    now = time.time()
+    out, warned = {}, False
+    bar = st.progress(0.0, text="Fetching spread margins...")
+    for n, p in enumerate(pairs, 1):
+        key = (p["sell"], p["buy"])
+        hit = cache.get(key)
+        if hit and now - hit[0] < MARGIN_TTL:
+            out[key] = hit[1]
+        else:
+            orders = [
+                {"exchange": "NFO", "tradingsymbol": p["buy"], "transaction_type": "BUY",
+                 "variety": "regular", "product": "NRML", "order_type": "LIMIT",
+                 "quantity": int(p["lot"]), "price": float(p["buy_price"])},
+                {"exchange": "NFO", "tradingsymbol": p["sell"], "transaction_type": "SELL",
+                 "variety": "regular", "product": "NRML", "order_type": "LIMIT",
+                 "quantity": int(p["lot"]), "price": float(p["sell_price"])},
+            ]
+            try:
+                res = kite.basket_order_margins(orders, consider_positions=False)
+                m = res["final"]["total"]
+                cache[key] = (now, m)
+                out[key] = m
+            except Exception as e:
+                if not warned:
+                    st.warning(f"Some spread margin lookups failed: {e}")
+                    warned = True
+            time.sleep(0.15)
+        if n % 10 == 0 or n == len(pairs):
+            bar.progress(n / len(pairs), text=f"Fetching spread margins... {n}/{len(pairs)}")
+    bar.empty()
+    return out
+
+
 today = now_ist().date()
 inst = load_instruments(kite, today.isoformat())
 inst = inst[~inst["name"].isin(INDICES)]
 expiries = sorted(e for e in inst["expiry"].unique() if e >= today)[:3]
 
-with st.sidebar:
-    with st.form("filters"):
-        st.header("Filters")
-        expiry = st.selectbox("Expiry", expiries, format_func=lambda d: d.strftime("%d %b %Y"))
-        side = st.radio("Side", ["Both", "CE", "PE"], horizontal=True)
-        d_lo, d_hi = st.slider("Distance from spot (% OTM)", 0, 100, (20, 100))
-        roi_lo, roi_hi = st.slider("ROI % (bid premium / margin)", 0.0, 20.0, (1.0, 20.0), 0.1)
-        min_lots = st.number_input("Min lots available at bid", value=1, step=1)
-        min_oi = st.number_input("Min OI (lots)", value=0, step=10)
-        min_vol = st.number_input("Min volume (lots)", value=0, step=10)
-        min_bid = st.number_input("Min bid price", value=0.05, step=0.05)
-        search = st.text_input("Stock name contains")
-        max_cand = st.number_input("Max candidates for margin lookup", value=300, step=50)
-        auto = st.checkbox("Auto refresh")
-        interval = st.select_slider("Refresh every (seconds)", [60, 120, 300], value=120)
-        st.form_submit_button("Run screener")
+if view == "ROI screener":
+    with st.sidebar:
+        with st.form("filters"):
+            st.header("Filters")
+            expiry = st.selectbox("Expiry", expiries, format_func=lambda d: d.strftime("%d %b %Y"))
+            side = st.radio("Side", ["Both", "CE", "PE"], horizontal=True)
+            mode = st.radio("Trade type", list(MODES))
+            hedge_gap = st.slider("Spread: strikes between the two legs", 1, 10, 2)
+            d_lo, d_hi = st.slider("Distance of SOLD option from spot (% OTM)", 0, 100, (20, 100))
+            roi_lo, roi_hi = st.slider("ROI % (net credit / margin)", 0.0, 50.0, (1.0, 50.0), 0.5)
+            include_high = st.checkbox("Also show ROI above the upper limit (near-zero margin spreads)", value=True)
+            min_lots = st.number_input("Min lots available at market", value=1, step=1)
+            min_oi = st.number_input("Min OI of sold option (lots)", value=0, step=10)
+            min_vol = st.number_input("Min volume of sold option (lots)", value=0, step=10)
+            min_bid = st.number_input("Min bid price of sold option", value=0.05, step=0.05)
+            search = st.text_input("Stock name contains")
+            max_cand = st.number_input("Max candidates for margin lookup", value=300, step=50)
+            st.caption("Spread modes make one margin call per contract, so they are slower. "
+                       "Lower the candidates (for example 100) to speed it up.")
+            auto = st.checkbox("Auto refresh")
+            interval = st.select_slider("Refresh every (seconds)", [60, 120, 300], value=120)
+            st.form_submit_button("Run screener")
 
 
 def run():
-    opts = inst[inst["expiry"] == expiry].copy()
+    directions = MODES[mode]
+    spread = bool(directions)
+    chain = inst[inst["expiry"] == expiry]
+    opts = chain.copy()
     names = sorted(opts["name"].unique())
 
     # spot prices
@@ -110,7 +171,7 @@ def run():
         st.warning("No contracts in this distance range.")
         return
 
-    # market depth for every candidate
+    # market depth for every candidate (the SOLD option)
     qkeys = ["NFO:" + t for t in opts["tradingsymbol"]]
     quotes = {}
     with st.spinner(f"Fetching depth for {len(qkeys)} contracts..."):
@@ -150,13 +211,96 @@ def run():
         st.warning("Nothing left after the bid, OI and volume filters.")
         return
 
-    with st.spinner(f"Fetching margins for {len(df)} contracts..."):
-        items = [{"ts": r["ts"], "lot": r["Lot size"], "bid": r["Bid"]} for _, r in df.iterrows()]
-        margins = fetch_margins(items)
-    df["Margin/lot"] = df["ts"].map(margins)
+    if spread:
+        ladders = {k: g.sort_values("strike").reset_index(drop=True)
+                   for k, g in chain.groupby(["name", "instrument_type"])}
+
+        def pick_bought_leg(base, direction):
+            # credit: bought leg is further OTM than the sold leg
+            # inverse: bought leg is nearer to spot than the sold leg
+            out = base.copy()
+            b_ts, b_strike = [], []
+            for _, r in out.iterrows():
+                lad = ladders[(r["Stock"], r["Type"])]
+                hit = lad.index[lad["strike"] == r["Strike"]]
+                j = None
+                if len(hit):
+                    away = (r["Type"] == "CE") == (direction == "credit")
+                    j = hit[0] + (hedge_gap if away else -hedge_gap)
+                if j is not None and 0 <= j < len(lad):
+                    b_ts.append(lad.loc[j, "tradingsymbol"])
+                    b_strike.append(float(lad.loc[j, "strike"]))
+                else:
+                    b_ts.append(None)
+                    b_strike.append(None)
+            out["buy_ts"] = b_ts
+            out["Buy strike"] = b_strike
+            return out.dropna(subset=["buy_ts"])
+
+        parts = {d: pick_bought_leg(df, d) for d in directions}
+        tickers = sorted({t for p in parts.values() for t in p["buy_ts"]})
+        if not tickers:
+            st.warning("No second-leg strikes available. Try a smaller gap between legs.")
+            return
+
+        # the bought leg is bought at the market, so use the best ask
+        hq = {}
+        hkeys = ["NFO:" + t for t in tickers]
+        with st.spinner(f"Fetching depth for {len(hkeys)} buy-leg contracts..."):
+            for i in range(0, len(hkeys), 500):
+                hq.update(kite.quote(hkeys[i:i + 500]))
+                time.sleep(1.1)
+
+        def best_ask(ts):
+            d = hq.get("NFO:" + ts, {}).get("depth", {}).get("sell", [])
+            return (d[0]["price"], d[0]["quantity"]) if d else (0, 0)
+
+        def finish(p, direction):
+            p = p.copy()
+            asks = p["buy_ts"].map(best_ask)
+            p["Buy ask"] = asks.map(lambda x: x[0])
+            p["Buy lots at ask"] = [x[1] // l for x, l in zip(asks, p["Lot size"])]
+            p = p[(p["Buy ask"] > 0) & (p["Buy lots at ask"] >= min_lots) & (p["Bid"] > p["Buy ask"])]
+            if p.empty:
+                return p
+            p["Net credit/lot"] = ((p["Bid"] - p["Buy ask"]) * p["Lot size"]).round(0)
+            width = (p["Buy strike"] - p["Strike"]).abs() * p["Lot size"]
+            if direction == "credit":
+                p["Worst-case P&L/lot"] = (p["Net credit/lot"] - width).round(0)
+                p["Best-case P&L/lot"] = p["Net credit/lot"]
+            else:
+                p["Worst-case P&L/lot"] = p["Net credit/lot"]
+                p["Best-case P&L/lot"] = (p["Net credit/lot"] + width).round(0)
+            p["Spread"] = SPREAD_LABELS[direction]
+            p["Tradable lots"] = p[["Lots at bid", "Buy lots at ask"]].min(axis=1)
+            return p
+
+        frames = [f for f in (finish(p, d) for d, p in parts.items()) if not f.empty]
+        if not frames:
+            st.warning("No spreads where the sold option's bid is above the bought option's ask.")
+            return
+        df = pd.concat(frames, ignore_index=True)
+
+        pairs = [{"sell": r["ts"], "buy": r["buy_ts"], "lot": r["Lot size"],
+                  "sell_price": r["Bid"], "buy_price": r["Buy ask"]} for _, r in df.iterrows()]
+        margins = fetch_hedged_margins(pairs)
+        df["Margin/lot"] = [margins.get((a, b)) for a, b in zip(df["ts"], df["buy_ts"])]
+        credit_col = "Net credit/lot"
+        df = df.drop(columns=["buy_ts", "Premium/lot"])
+    else:
+        with st.spinner(f"Fetching margins for {len(df)} contracts..."):
+            items = [{"ts": r["ts"], "lot": r["Lot size"], "bid": r["Bid"]} for _, r in df.iterrows()]
+            margins = fetch_margins(items)
+        df["Margin/lot"] = df["ts"].map(margins)
+        credit_col = "Premium/lot"
+
     df = df.dropna(subset=["Margin/lot"])
-    df["ROI %"] = (df["Premium/lot"] / df["Margin/lot"] * 100).round(2)
-    df = df[df["ROI %"].between(roi_lo, roi_hi)].sort_values("ROI %", ascending=False)
+    # margin can be zero or tiny for fully covered spreads; floor at 1 to avoid divide-by-zero
+    df["ROI %"] = (df[credit_col] / df["Margin/lot"].clip(lower=1) * 100).round(2)
+    keep = df["ROI %"].between(roi_lo, roi_hi)
+    if include_high:
+        keep = keep | (df["ROI %"] > roi_hi)
+    df = df[keep].sort_values("ROI %", ascending=False)
     if df.empty:
         st.warning("No contracts match the ROI range. Try lowering the minimum ROI.")
         return
@@ -180,16 +324,206 @@ def run():
         show, use_container_width=True, hide_index=True,
         column_config={
             "ROI %": st.column_config.ProgressColumn(
-                "ROI %", format="%.2f%%", min_value=0.0, max_value=float(max(df["ROI %"].max(), 1.0))),
+                "ROI %", format="%.2f%%", min_value=0.0,
+                max_value=float(min(max(df["ROI %"].max(), 1.0), 100.0))),
             "Bid": st.column_config.NumberColumn("Bid", format="₹%.2f"),
             "Ask": st.column_config.NumberColumn("Ask", format="₹%.2f"),
+            "Buy ask": st.column_config.NumberColumn("Buy ask", format="₹%.2f"),
             "Premium/lot": st.column_config.NumberColumn("Premium/lot", format="₹%d"),
+            "Net credit/lot": st.column_config.NumberColumn("Net credit/lot", format="₹%d"),
+            "Worst-case P&L/lot": st.column_config.NumberColumn("Worst-case P&L/lot", format="₹%d"),
+            "Best-case P&L/lot": st.column_config.NumberColumn("Best-case P&L/lot", format="₹%d"),
             "Margin/lot": st.column_config.NumberColumn("Margin/lot", format="₹%d"),
             "OTM %": st.column_config.NumberColumn("OTM %", format="%.1f%%"),
         },
     )
-    st.caption(f"Updated {now_ist().strftime('%H:%M:%S')} IST. ROI = bid x lot size / SELL margin per lot. "
-               "Margin is standalone (no hedge benefit) and cached for 30 minutes.")
+    if spread:
+        note = ("Spreads: sell the option at its bid, buy the other leg at its ask. "
+                "ROI = net credit / margin (Kite basket margin, hedge benefit applied). "
+                "Worst-case is at expiry; a positive worst-case means the spread is locked in profit at these prices.")
+    else:
+        note = "Naked: ROI = bid x lot size / SELL margin per lot (standalone, no hedge benefit)."
+    st.caption(f"Updated {now_ist().strftime('%H:%M:%S')} IST. {note} Margins are cached for 30 minutes.")
 
 
-st.fragment(run_every=interval if auto else None)(run)()
+def scan_free_money(fm_exp, fm_dist, fm_lots, fm_min_credit, fm_cap, fm_search):
+    """Find pairs where a nearer-to-spot option can be BOUGHT at its ask while a farther-OTM
+    option of the same type can be SOLD at a higher bid: a net credit with no loss at expiry."""
+    chain_all = inst[inst["expiry"].isin(fm_exp)].copy()
+    if fm_search:
+        chain_all = chain_all[chain_all["name"].str.contains(fm_search.upper())]
+    if chain_all.empty:
+        return None
+
+    names = sorted(chain_all["name"].unique())
+    keys = ["NSE:" + n for n in names]
+    spots = {}
+    for i in range(0, len(keys), 500):
+        spots.update(kite.ltp(keys[i:i + 500]))
+    spot_map = {k[4:]: v["last_price"] for k, v in spots.items()}
+    chain_all = chain_all[chain_all["name"].isin(spot_map)].copy()
+    chain_all["spot"] = chain_all["name"].map(spot_map)
+    is_ce = chain_all["instrument_type"] == "CE"
+    chain_all["dist"] = ((chain_all["strike"] - chain_all["spot"]) / chain_all["spot"] * 100).where(
+        is_ce, (chain_all["spot"] - chain_all["strike"]) / chain_all["spot"] * 100)
+    # the bought (near) leg can be slightly in the money; the sold (far) leg is capped by the slider
+    chain_all = chain_all[chain_all["dist"].between(-10, fm_dist[1])]
+
+    qkeys = ["NFO:" + t for t in chain_all["tradingsymbol"]]
+    quotes = {}
+    nb = max(1, (len(qkeys) + 499) // 500)
+    bar = st.progress(0.0, text="Scanning order books...")
+    for b, i in enumerate(range(0, len(qkeys), 500), 1):
+        quotes.update(kite.quote(qkeys[i:i + 500]))
+        bar.progress(b / nb, text=f"Scanning order books... {b}/{nb}")
+        time.sleep(1.1)
+    bar.empty()
+
+    live, recs = 0, []
+    for (nm, tp, ex), g in chain_all.groupby(["name", "instrument_type", "expiry"]):
+        # sorted so that a larger index means further out of the money
+        g = g.sort_values("strike", ascending=(tp == "CE")).reset_index(drop=True)
+        n = len(g)
+        if n < 2:
+            continue
+        bid, ask, bq, aq = np.zeros(n), np.zeros(n), np.zeros(n), np.zeros(n)
+        for k, ts in enumerate(g["tradingsymbol"]):
+            d = quotes.get("NFO:" + ts, {}).get("depth", {})
+            b_, s_ = d.get("buy", []), d.get("sell", [])
+            if b_:
+                bid[k], bq[k] = b_[0]["price"], b_[0]["quantity"]
+            if s_:
+                ask[k], aq[k] = s_[0]["price"], s_[0]["quantity"]
+        crossed = (bid > 0) & (ask > 0) & (bid >= ask)  # bad data, ignore both sides
+        bid[crossed], ask[crossed] = 0, 0
+        live += int(((bid > 0) & (ask > 0)).sum())
+
+        ii, jj = np.triu_indices(n, k=1)  # i = near leg (buy), j = far leg (sell)
+        ok = (ask[ii] > 0) & (bid[jj] > 0) & (bid[jj] > ask[ii])
+        lot = int(g.loc[0, "lot_size"])
+        for i, j in zip(ii[ok], jj[ok]):
+            dj = float(g.loc[j, "dist"])
+            if not (fm_dist[0] <= dj <= fm_dist[1]):
+                continue
+            sell_lots, buy_lots = int(bq[j] // lot), int(aq[i] // lot)
+            tradable = min(sell_lots, buy_lots)
+            credit = (bid[j] - ask[i]) * lot
+            if tradable < fm_lots or credit < fm_min_credit:
+                continue
+            width = abs(g.loc[j, "strike"] - g.loc[i, "strike"]) * lot
+            qs = quotes.get("NFO:" + g.loc[j, "tradingsymbol"], {})
+            qb = quotes.get("NFO:" + g.loc[i, "tradingsymbol"], {})
+            recs.append({
+                "ts": g.loc[j, "tradingsymbol"], "buy_ts": g.loc[i, "tradingsymbol"],
+                "Stock": nm, "Expiry": ex.strftime("%d %b"), "Type": tp,
+                "Spot": round(float(g.loc[j, "spot"]), 2),
+                "Strike": float(g.loc[j, "strike"]), "Buy strike": float(g.loc[i, "strike"]),
+                "OTM %": round(dj, 1),
+                "Bid": float(bid[j]), "Buy ask": float(ask[i]),
+                "Lots at bid": sell_lots, "Buy lots at ask": buy_lots, "Tradable lots": tradable,
+                "Lot size": lot,
+                "Net credit/lot": round(credit, 0),
+                "Worst-case P&L/lot": round(credit, 0),
+                "Best-case P&L/lot": round(credit + width, 0),
+                "Profit at tradable lots": round(credit * tradable, 0),
+                "OI (lots)": round(qs.get("oi", 0) / lot), "Volume (lots)": round(qs.get("volume", 0) / lot),
+                "Buy OI (lots)": round(qb.get("oi", 0) / lot), "Buy volume (lots)": round(qb.get("volume", 0) / lot),
+            })
+
+    stats = {"scanned": len(qkeys), "live": live, "pairs": len(recs)}
+    if not recs:
+        return {"df": pd.DataFrame(), "stats": stats, "time": now_ist()}
+
+    df = pd.DataFrame(recs).sort_values("Profit at tradable lots", ascending=False).head(int(fm_cap))
+    pairs = [{"sell": r["ts"], "buy": r["buy_ts"], "lot": r["Lot size"],
+              "sell_price": r["Bid"], "buy_price": r["Buy ask"]} for _, r in df.iterrows()]
+    margins = fetch_hedged_margins(pairs)
+    df["Margin/lot"] = [margins.get((a, b)) for a, b in zip(df["ts"], df["buy_ts"])]
+    df = df.dropna(subset=["Margin/lot"])
+    df["ROI %"] = (df["Net credit/lot"] / df["Margin/lot"].clip(lower=1) * 100).round(2)
+    df = df.drop(columns=["buy_ts"]).sort_values("ROI %", ascending=False)
+    return {"df": df, "stats": stats, "time": now_ist()}
+
+
+def free_money():
+    st.subheader("Free money scanner")
+    st.caption("Looks for a nearer-to-spot option you can BUY at its ask while a farther-OTM option of the "
+               "same type can be SOLD at a higher bid. That pays you a net credit and, at expiry, "
+               "cannot lose money. ROI, margin, lots and OI use the same method as the ROI screener.")
+    with st.expander("Scan settings", expanded=True):
+        fm_exp = st.multiselect("Expiries", expiries, default=expiries[:1],
+                                format_func=lambda d: d.strftime("%d %b %Y"))
+        c1, c2 = st.columns(2)
+        fm_dist = c1.slider("Sold option distance from spot (% OTM)", 0, 100, (0, 100))
+        fm_lots = c2.number_input("Min tradable lots", value=1, step=1)
+        fm_min_credit = c1.number_input("Min net credit per lot (₹)", value=1, step=1)
+        fm_cap = c2.number_input("Max pairs for margin lookup", value=100, step=25)
+        fm_search = st.text_input("Stock name contains", key="fm_search")
+
+    if st.button("Scan free money", type="primary"):
+        if not fm_exp:
+            st.warning("Pick at least one expiry.")
+        else:
+            st.session_state["fm_result"] = scan_free_money(
+                fm_exp, fm_dist, fm_lots, fm_min_credit, fm_cap, fm_search)
+            st.session_state["fm_ran"] = True
+
+    if not st.session_state.get("fm_ran"):
+        st.info("Press **Scan free money**. A scan reads the order book of every F&O stock option "
+                "in your selected expiries, so it takes about a minute.")
+        return
+    res = st.session_state.get("fm_result")
+    if not res:
+        st.warning("No contracts found for these settings.")
+        return
+
+    stats, df = res["stats"], res["df"]
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Contracts scanned", f"{stats['scanned']:,}")
+    c2.metric("With live bid and ask", f"{stats['live']:,}")
+    c3.metric("Free-money pairs", stats["pairs"])
+    if df.empty:
+        if stats["live"] == 0:
+            st.warning("No live order books found. The market may be closed.")
+        else:
+            st.success("No free-money pairs at the current market bids and asks. Try again later.")
+        st.caption(f"Scanned at {res['time'].strftime('%H:%M:%S')} IST.")
+        return
+
+    show = df.drop(columns=["ts"])
+    st.download_button(
+        "Download as Excel",
+        data=to_excel(show),
+        file_name=f"free_money_{res['time'].strftime('%Y%m%d_%H%M')}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        icon=":material/download:",
+        on_click="ignore",
+        key="fm_download",
+    )
+    st.dataframe(
+        show, use_container_width=True, hide_index=True,
+        column_config={
+            "ROI %": st.column_config.ProgressColumn(
+                "ROI %", format="%.2f%%", min_value=0.0,
+                max_value=float(min(max(df["ROI %"].max(), 1.0), 100.0))),
+            "Bid": st.column_config.NumberColumn("Bid", format="₹%.2f"),
+            "Buy ask": st.column_config.NumberColumn("Buy ask", format="₹%.2f"),
+            "Net credit/lot": st.column_config.NumberColumn("Net credit/lot", format="₹%d"),
+            "Worst-case P&L/lot": st.column_config.NumberColumn("Worst-case P&L/lot", format="₹%d"),
+            "Best-case P&L/lot": st.column_config.NumberColumn("Best-case P&L/lot", format="₹%d"),
+            "Profit at tradable lots": st.column_config.NumberColumn("Profit at tradable lots", format="₹%d"),
+            "Margin/lot": st.column_config.NumberColumn("Margin/lot", format="₹%d"),
+            "OTM %": st.column_config.NumberColumn("OTM %", format="%.1f%%"),
+        },
+    )
+    st.caption(f"Scanned at {res['time'].strftime('%H:%M:%S')} IST. Sell the far strike at its bid, buy the near "
+               "strike at its ask. Margin is Kite's basket margin with hedge benefit, cached for 30 minutes. "
+               "Only the top pairs by profit at tradable lots get a margin lookup. "
+               "Quotes like these are often stale or tiny in size, so check before trading, and place both legs "
+               "as one basket.")
+
+
+if view == "ROI screener":
+    st.fragment(run_every=interval if auto else None)(run)()
+else:
+    free_money()
