@@ -11,7 +11,7 @@ st.set_page_config(page_title="F&O sell screener", layout="wide")
 apply_theme()
 
 INDICES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"}
-MARGIN_TTL = 1800  # seconds; margin per lot barely changes intraday
+MARGIN_TTL = 180  # seconds; margins can change intraday, especially near expiry
 
 MODES = {
     "Naked (sell only)": [],
@@ -55,7 +55,7 @@ def to_excel(df):
 
 
 def fetch_margins(items):
-    """Naked SELL margin per lot from Kite's order margin API, cached for 30 min."""
+    """Naked SELL margin per lot from Kite's order margin API, cached for 3 min."""
     cache = margin_cache()
     now = time.time()
     todo = [i for i in items if i["ts"] not in cache or now - cache[i["ts"]][0] > MARGIN_TTL]
@@ -73,11 +73,13 @@ def fetch_margins(items):
         except Exception as e:
             st.warning(f"Margin lookup failed for a batch: {e}")
         time.sleep(0.3)
-    return {i["ts"]: cache[i["ts"]][1] for i in items if i["ts"] in cache}
+    # never fall back to an out-of-date margin if a refresh failed
+    return {i["ts"]: cache[i["ts"]][1] for i in items
+            if i["ts"] in cache and now - cache[i["ts"]][0] <= MARGIN_TTL}
 
 
 def fetch_hedged_margins(pairs):
-    """Margin for a sell leg + buy leg together (hedge benefit applied), cached 30 min."""
+    """Margin for a sell leg + buy leg together (hedge benefit applied), cached 3 min."""
     cache = hedge_margin_cache()
     now = time.time()
     out, warned = {}, False
@@ -86,7 +88,7 @@ def fetch_hedged_margins(pairs):
         key = (p["sell"], p["buy"])
         hit = cache.get(key)
         if hit and now - hit[0] < MARGIN_TTL:
-            out[key] = hit[1]
+            out[key] = hit[1:]
         else:
             orders = [
                 {"exchange": "NFO", "tradingsymbol": p["buy"], "transaction_type": "BUY",
@@ -98,8 +100,9 @@ def fetch_hedged_margins(pairs):
             ]
             try:
                 res = kite.basket_order_margins(orders, consider_positions=False)
-                m = res["final"]["total"]
-                cache[key] = (now, m)
+                # final = with hedge benefit; initial = needed to place the orders
+                m = (res["final"]["total"], res["initial"]["total"])
+                cache[key] = (now, *m)
                 out[key] = m
             except Exception as e:
                 if not warned:
@@ -112,16 +115,9 @@ def fetch_hedged_margins(pairs):
     return out
 
 
-def add_trade_label(df):
-    """Add one readable 'Trade' column (both legs together) and put it first, next to ROI."""
-    df = df.copy()
-    label = "SELL " + df["Stock"] + " " + df["Strike"].map("{:g}".format) + " " + df["Type"]
-    if "Buy strike" in df.columns:
-        label = label + "  |  BUY " + df["Buy strike"].map("{:g}".format) + " " + df["Type"]
-    if "Expiry" in df.columns:
-        label = label + "  (" + df["Expiry"] + ")"
-    df["Trade"] = label
-    lead = ["Trade", "ROI %"]
+def order_columns(df, lead):
+    """Put the lead columns first, in the given order, and keep all the others after them."""
+    lead = [c for c in lead if c in df.columns]
     return df[lead + [c for c in df.columns if c not in lead]]
 
 
@@ -162,6 +158,37 @@ def safe_quote(keys, label=None, size=400):
     if failed:
         st.warning(f"{failed} of {nb} order-book requests failed even after retries, so results may be "
                    "incomplete. Zerodha may be rate limiting. Wait a minute and try again.")
+    return out
+
+
+def atm_percent(chain, spot_map, names):
+    """ATM straddle (ATM CE + ATM PE premium) as a % of the stock price, for each stock."""
+    legs = {}
+    for name, g in chain[chain["name"].isin(names)].groupby("name"):
+        pairs = g.pivot_table(index="strike", columns="instrument_type",
+                              values="tradingsymbol", aggfunc="first")
+        if not {"CE", "PE"} <= set(pairs.columns):
+            continue
+        pairs = pairs.dropna(subset=["CE", "PE"])
+        if pairs.empty:
+            continue
+        atm = min(pairs.index, key=lambda k: abs(k - spot_map[name]))
+        legs[name] = ("NFO:" + pairs.loc[atm, "CE"], "NFO:" + pairs.loc[atm, "PE"])
+    quotes = safe_quote([k for pair in legs.values() for k in pair], label="Fetching ATM premiums...")
+
+    def price(key):
+        """Mid of best bid and ask; last traded price if either side is missing."""
+        q = quotes.get(key, {})
+        buy, sell = q.get("depth", {}).get("buy", []), q.get("depth", {}).get("sell", [])
+        bid = buy[0]["price"] if buy else 0
+        ask = sell[0]["price"] if sell else 0
+        return (bid + ask) / 2 if bid > 0 and ask > 0 else q.get("last_price", 0)
+
+    out = {}
+    for name, (ce, pe) in legs.items():
+        c, p = price(ce), price(pe)
+        if c > 0 and p > 0:
+            out[name] = round((c + p) / spot_map[name] * 100, 2)
     return out
 
 
@@ -327,7 +354,9 @@ def run():
         pairs = [{"sell": r["ts"], "buy": r["buy_ts"], "lot": r["Lot size"],
                   "sell_price": r["Bid"], "buy_price": r["Buy ask"]} for _, r in df.iterrows()]
         margins = fetch_hedged_margins(pairs)
-        df["Margin/lot"] = [margins.get((a, b)) for a, b in zip(df["ts"], df["buy_ts"])]
+        found = [margins.get((a, b), (None, None)) for a, b in zip(df["ts"], df["buy_ts"])]
+        df["Margin/lot"] = [m[0] for m in found]
+        df["Upfront margin/lot"] = [m[1] for m in found]
         credit_col = "Net credit/lot"
         df = df.drop(columns=["buy_ts", "Premium/lot"])
     else:
@@ -352,7 +381,10 @@ def run():
     c1.metric("Matches", len(df))
     c2.metric("Stocks", df["Stock"].nunique())
     c3.metric("Expiry", expiry.strftime("%d %b"))
-    show = add_trade_label(df.drop(columns=["ts"]))
+    df["Expiry"] = expiry.strftime("%d %b")
+    df["ATM %"] = df["Stock"].map(atm_percent(chain, spot_map, set(df["Stock"])))
+    show = order_columns(df.drop(columns=["ts"]),
+                         ["Stock", "Spot", "Strike", "Type", "Expiry", "ROI %", "OTM %", "ATM %", "Buy strike"])
 
     st.download_button(
         "Download as Excel",
@@ -378,6 +410,8 @@ def run():
             "Best-case P&L/lot": st.column_config.NumberColumn("Best-case P&L/lot", format="₹%d"),
             "Margin/lot": st.column_config.NumberColumn("Margin/lot", format="₹%d"),
             "OTM %": st.column_config.NumberColumn("OTM %", format="%.1f%%"),
+            "ATM %": st.column_config.NumberColumn("ATM %", format="%.2f%%"),
+            "Upfront margin/lot": st.column_config.NumberColumn("Upfront margin/lot", format="₹%d"),
         },
     )
     if spread:
@@ -386,7 +420,7 @@ def run():
                 "Worst-case is at expiry; a positive worst-case means the spread is locked in profit at these prices.")
     else:
         note = "Naked: ROI = bid x lot size / SELL margin per lot (standalone, no hedge benefit)."
-    st.caption(f"Updated {now_ist().strftime('%H:%M:%S')} IST. {note} Margins are cached for 30 minutes.")
+    st.caption(f"Updated {now_ist().strftime('%H:%M:%S')} IST. {note} Margins are cached for 3 minutes.")
 
 
 def scan_free_money(fm_exp, fm_dist, fm_lots, fm_min_credit, fm_cap, fm_search):
@@ -472,7 +506,9 @@ def scan_free_money(fm_exp, fm_dist, fm_lots, fm_min_credit, fm_cap, fm_search):
     pairs = [{"sell": r["ts"], "buy": r["buy_ts"], "lot": r["Lot size"],
               "sell_price": r["Bid"], "buy_price": r["Buy ask"]} for _, r in df.iterrows()]
     margins = fetch_hedged_margins(pairs)
-    df["Margin/lot"] = [margins.get((a, b)) for a, b in zip(df["ts"], df["buy_ts"])]
+    found = [margins.get((a, b), (None, None)) for a, b in zip(df["ts"], df["buy_ts"])]
+    df["Margin/lot"] = [m[0] for m in found]
+    df["Upfront margin/lot"] = [m[1] for m in found]
     df = df.dropna(subset=["Margin/lot"])
     df["ROI %"] = (df["Net credit/lot"] / df["Margin/lot"].clip(lower=1) * 100).round(2)
     df = df.drop(columns=["buy_ts"]).sort_values("ROI %", ascending=False)
@@ -524,7 +560,8 @@ def free_money():
         st.caption(f"Scanned at {res['time'].strftime('%H:%M:%S')} IST.")
         return
 
-    show = add_trade_label(df.drop(columns=["ts"]))
+    show = order_columns(df.drop(columns=["ts"]),
+                         ["Stock", "Spot", "Strike", "Type", "Expiry", "ROI %", "Buy strike"])
     st.download_button(
         "Download as Excel",
         data=to_excel(show),
@@ -548,10 +585,12 @@ def free_money():
             "Profit at tradable lots": st.column_config.NumberColumn("Profit at tradable lots", format="₹%d"),
             "Margin/lot": st.column_config.NumberColumn("Margin/lot", format="₹%d"),
             "OTM %": st.column_config.NumberColumn("OTM %", format="%.1f%%"),
+            "ATM %": st.column_config.NumberColumn("ATM %", format="%.2f%%"),
+            "Upfront margin/lot": st.column_config.NumberColumn("Upfront margin/lot", format="₹%d"),
         },
     )
     st.caption(f"Scanned at {res['time'].strftime('%H:%M:%S')} IST. Sell the far strike at its bid, buy the near "
-               "strike at its ask. Margin is Kite's basket margin with hedge benefit, cached for 30 minutes. "
+               "strike at its ask. Margin is Kite's basket margin with hedge benefit, cached for 3 minutes. "
                "Only the top pairs by profit at tradable lots get a margin lookup. "
                "Quotes like these are often stale or tiny in size, so check before trading, and place both legs "
                "as one basket.")
