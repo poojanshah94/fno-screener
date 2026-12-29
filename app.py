@@ -115,6 +115,18 @@ def fetch_hedged_margins(pairs):
     return out
 
 
+def trade_label(df):
+    """Both legs of a spread in one readable line."""
+    strike = "{:g}".format
+    return ("SELL " + df["Stock"] + " " + df["Strike"].map(strike) + " " + df["Type"]
+            + "  |  BUY " + df["Buy strike"].map(strike) + " " + df["Type"]
+            + "  (" + df["Expiry"] + ")")
+
+
+HIDDEN = ["Worst-case P&L/lot", "Best-case P&L/lot", "Profit at tradable lots",
+          "Buy OI (lots)", "Buy volume (lots)"]
+
+
 def order_columns(df, lead):
     """Put the lead columns first, in the given order, and keep all the others after them."""
     lead = [c for c in lead if c in df.columns]
@@ -383,8 +395,10 @@ def run():
     c3.metric("Expiry", expiry.strftime("%d %b"))
     df["Expiry"] = expiry.strftime("%d %b")
     df["ATM %"] = df["Stock"].map(atm_percent(chain, spot_map, set(df["Stock"])))
-    show = order_columns(df.drop(columns=["ts"]),
-                         ["Stock", "Spot", "Strike", "Type", "Expiry", "ROI %", "OTM %", "ATM %", "Buy strike"])
+    if spread:
+        df["Trade"] = trade_label(df)
+    show = order_columns(df.drop(columns=["ts"] + HIDDEN, errors="ignore"),
+                         ["Stock", "Spot", "Strike", "Type", "Expiry", "ROI %", "Trade", "OTM %", "ATM %", "Buy strike"])
 
     st.download_button(
         "Download as Excel",
@@ -406,8 +420,6 @@ def run():
             "Buy ask": st.column_config.NumberColumn("Buy ask", format="₹%.2f"),
             "Premium/lot": st.column_config.NumberColumn("Premium/lot", format="₹%d"),
             "Net credit/lot": st.column_config.NumberColumn("Net credit/lot", format="₹%d"),
-            "Worst-case P&L/lot": st.column_config.NumberColumn("Worst-case P&L/lot", format="₹%d"),
-            "Best-case P&L/lot": st.column_config.NumberColumn("Best-case P&L/lot", format="₹%d"),
             "Margin/lot": st.column_config.NumberColumn("Margin/lot", format="₹%d"),
             "OTM %": st.column_config.NumberColumn("OTM %", format="%.1f%%"),
             "ATM %": st.column_config.NumberColumn("ATM %", format="%.2f%%"),
@@ -416,8 +428,7 @@ def run():
     )
     if spread:
         note = ("Spreads: sell the option at its bid, buy the other leg at its ask. "
-                "ROI = net credit / margin (Kite basket margin, hedge benefit applied). "
-                "Worst-case is at expiry; a positive worst-case means the spread is locked in profit at these prices.")
+                "ROI = net credit / margin (Kite basket margin, hedge benefit applied).")
     else:
         note = "Naked: ROI = bid x lot size / SELL margin per lot (standalone, no hedge benefit)."
     st.caption(f"Updated {now_ist().strftime('%H:%M:%S')} IST. {note} Margins are cached for 3 minutes.")
@@ -560,8 +571,9 @@ def free_money():
         st.caption(f"Scanned at {res['time'].strftime('%H:%M:%S')} IST.")
         return
 
-    show = order_columns(df.drop(columns=["ts"]),
-                         ["Stock", "Spot", "Strike", "Type", "Expiry", "ROI %", "Buy strike"])
+    df["Trade"] = trade_label(df)
+    show = order_columns(df.drop(columns=["ts"] + HIDDEN, errors="ignore"),
+                         ["Stock", "Spot", "Strike", "Type", "Expiry", "ROI %", "Trade", "Buy strike"])
     st.download_button(
         "Download as Excel",
         data=to_excel(show),
@@ -580,9 +592,6 @@ def free_money():
             "Bid": st.column_config.NumberColumn("Bid", format="₹%.2f"),
             "Buy ask": st.column_config.NumberColumn("Buy ask", format="₹%.2f"),
             "Net credit/lot": st.column_config.NumberColumn("Net credit/lot", format="₹%d"),
-            "Worst-case P&L/lot": st.column_config.NumberColumn("Worst-case P&L/lot", format="₹%d"),
-            "Best-case P&L/lot": st.column_config.NumberColumn("Best-case P&L/lot", format="₹%d"),
-            "Profit at tradable lots": st.column_config.NumberColumn("Profit at tradable lots", format="₹%d"),
             "Margin/lot": st.column_config.NumberColumn("Margin/lot", format="₹%d"),
             "OTM %": st.column_config.NumberColumn("OTM %", format="%.1f%%"),
             "ATM %": st.column_config.NumberColumn("ATM %", format="%.2f%%"),
