@@ -236,6 +236,23 @@ def news_panel(df):
                 + "".join(rows) + "</table>", unsafe_allow_html=True)
 
 
+# column order and widths (pixels); columns a view does not have are simply skipped
+ORDER = ["Stock", "Expiry", "Spot", "Strike", "Type", "Buy strike", "OTM %", "ATM %", "Bid", "Ask", "Buy ask",
+         "Lot size", "Volume (lots)", "Premium/lot", "Net credit/lot", "Margin/lot", "ROI %", "Trade",
+         "Result date", "Latest news", "News link"]
+WIDTHS = {"Stock": 92, "Expiry": 68, "Spot": 68, "Strike": 63, "Type": 63, "Buy strike": 80, "OTM %": 70,
+          "ATM %": 72, "Bid": 68, "Ask": 68, "Buy ask": 68, "Lot size": 73, "Volume (lots)": 98,
+          "Premium/lot": 94, "Net credit/lot": 105, "Margin/lot": 90, "ROI %": 118, "Trade": 320,
+          "Result date": 119, "Latest news": 140, "News link": 87}
+
+
+def sized(config):
+    """Apply the fixed widths on top of each column's number or link format."""
+    for col, px in WIDTHS.items():
+        config.setdefault(col, st.column_config.Column(col))["width"] = px
+    return config
+
+
 def order_columns(df, lead):
     """Put the lead columns first, in the given order, and keep all the others after them."""
     lead = [c for c in lead if c in df.columns]
@@ -507,9 +524,7 @@ def run():
     if spread:
         df["Trade"] = trade_label(df)
     df = add_company_info(df)
-    show = order_columns(df.drop(columns=["ts"] + HIDDEN, errors="ignore"),
-                         ["Stock", "Spot", "Strike", "Type", "Expiry", "ROI %", "Trade", "OTM %", "ATM %",
-                          "Result date", "Latest news", "News link", "Buy strike"])
+    show = order_columns(df.drop(columns=["ts"] + HIDDEN, errors="ignore"), ORDER)
 
     st.download_button(
         "Download as Excel",
@@ -522,7 +537,7 @@ def run():
     )
     st.dataframe(
         show, use_container_width=True, hide_index=True,
-        column_config={
+        column_config=sized({
             "ROI %": st.column_config.ProgressColumn(
                 "ROI %", format="%.2f%%", min_value=0.0,
                 max_value=float(min(max(df["ROI %"].max(), 1.0), 100.0))),
@@ -535,9 +550,9 @@ def run():
             "OTM %": st.column_config.NumberColumn("OTM %", format="%.1f%%"),
             "ATM %": st.column_config.NumberColumn("ATM %", format="%.2f%%"),
             "Upfront margin/lot": st.column_config.NumberColumn("Upfront margin/lot", format="₹%d"),
-            "Latest news": st.column_config.TextColumn("Latest news", width="large"),
+            "Latest news": st.column_config.TextColumn("Latest news"),
             "News link": st.column_config.LinkColumn("News link", display_text="Open"),
-        },
+        }),
     )
     news_panel(show)
     if spread:
@@ -687,9 +702,7 @@ def free_money():
 
     df["Trade"] = trade_label(df)
     df = add_company_info(df)
-    show = order_columns(df.drop(columns=["ts"] + HIDDEN, errors="ignore"),
-                         ["Stock", "Spot", "Strike", "Type", "Expiry", "ROI %", "Trade",
-                          "Result date", "Latest news", "News link", "Buy strike"])
+    show = order_columns(df.drop(columns=["ts"] + HIDDEN, errors="ignore"), ORDER)
     st.download_button(
         "Download as Excel",
         data=to_excel(show),
@@ -701,7 +714,7 @@ def free_money():
     )
     st.dataframe(
         show, use_container_width=True, hide_index=True,
-        column_config={
+        column_config=sized({
             "ROI %": st.column_config.ProgressColumn(
                 "ROI %", format="%.2f%%", min_value=0.0,
                 max_value=float(min(max(df["ROI %"].max(), 1.0), 100.0))),
@@ -712,9 +725,9 @@ def free_money():
             "OTM %": st.column_config.NumberColumn("OTM %", format="%.1f%%"),
             "ATM %": st.column_config.NumberColumn("ATM %", format="%.2f%%"),
             "Upfront margin/lot": st.column_config.NumberColumn("Upfront margin/lot", format="₹%d"),
-            "Latest news": st.column_config.TextColumn("Latest news", width="large"),
+            "Latest news": st.column_config.TextColumn("Latest news"),
             "News link": st.column_config.LinkColumn("News link", display_text="Open"),
-        },
+        }),
     )
     news_panel(show)
     st.caption(f"Scanned at {res['time'].strftime('%H:%M:%S')} IST. Sell the far strike at its bid, buy the near "
