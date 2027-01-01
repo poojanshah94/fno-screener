@@ -1,5 +1,10 @@
+import json
 import time
+from datetime import datetime, timedelta
+from http.cookiejar import CookieJar
 from io import BytesIO
+from urllib.parse import quote_plus
+from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 import numpy as np
 import pandas as pd
@@ -124,7 +129,91 @@ def trade_label(df):
 
 
 HIDDEN = ["Worst-case P&L/lot", "Best-case P&L/lot", "Profit at tradable lots",
-          "Buy OI (lots)", "Buy volume (lots)"]
+          "Buy OI (lots)", "Buy volume (lots)", "Lots at bid", "OI (lots)"]
+
+
+NSE = "https://www.nseindia.com"
+
+
+def nse_json(path):
+    """Read one of the NSE website's data feeds. NSE needs browser-like headers and a cookie."""
+    opener = build_opener(HTTPCookieProcessor(CookieJar()))
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                             "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+               "Accept": "application/json,text/html,*/*", "Accept-Language": "en-US,en;q=0.9",
+               "Referer": NSE + "/"}
+    try:
+        opener.open(Request(NSE, headers=headers), timeout=8).close()
+    except Exception:
+        pass  # the data request below reports the real error
+    with opener.open(Request(NSE + path, headers=headers), timeout=10) as r:
+        data = json.load(r)
+    return data["data"] if isinstance(data, dict) else data
+
+
+def date_range(start, end):
+    return f"&from_date={start:%d-%m-%Y}&to_date={end:%d-%m-%Y}"
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def result_dates(day):
+    """Next announced board meeting for financial results, per stock."""
+    out = {}
+    for e in nse_json("/api/event-calendar?index=equities" + date_range(day, day + timedelta(days=90))):
+        if "result" not in f"{e.get('purpose', '')} {e.get('bm_desc', '')}".lower():
+            continue
+        d = datetime.strptime(e["date"], "%d-%b-%Y").date()
+        if d >= day and (e["symbol"] not in out or d < out[e["symbol"]]):
+            out[e["symbol"]] = d
+    return out
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def latest_filings(day):
+    """Newest company announcement filed with NSE in the last 7 days, per stock."""
+    out = {}
+    for a in nse_json("/api/corporate-announcements?index=equities" + date_range(day - timedelta(days=7), day)):
+        when = datetime.strptime(a["an_dt"], "%d-%b-%Y %H:%M:%S")
+        sym = a["symbol"]
+        if sym not in out or when > out[sym][0]:
+            text = " ".join((a.get("attchmntText") or a.get("desc") or "").split())
+            out[sym] = (when, text, a.get("attchmntFile") or "")
+    return out
+
+
+def add_company_info(df):
+    """Add result date, latest news summary and a link. A failed NSE request never stops the screener."""
+    df = df.copy()
+    day = now_ist().date()
+    try:
+        dates = result_dates(day)
+        df["Result date"] = [dates[s].strftime("%d %b %Y") if s in dates else "Not announced"
+                             for s in df["Stock"]]
+    except Exception as e:
+        df["Result date"] = "Unavailable"
+        st.warning(f"Could not get result dates from NSE: {e}")
+    try:
+        news = latest_filings(day)
+        none_text = "No filing in last 7 days"
+    except Exception as e:
+        news, none_text = {}, "Unavailable"
+        st.warning(f"Could not get news from NSE: {e}")
+
+    def summary(sym):
+        if sym not in news:
+            return none_text
+        when, text, _ = news[sym]
+        return f"{when:%d %b %H:%M} - {text[:160]}"
+
+    def link(sym):
+        # the filing itself if there is one, otherwise a news search for the stock
+        filed = news.get(sym, (None, "", ""))[2]
+        return filed if filed.startswith("http") else (
+            "https://news.google.com/search?q=" + quote_plus(f"{sym} share NSE when:7d") + "&hl=en-IN&gl=IN&ceid=IN:en")
+
+    df["Latest news"] = df["Stock"].map(summary)
+    df["News link"] = df["Stock"].map(link)
+    return df
 
 
 def order_columns(df, lead):
@@ -397,8 +486,10 @@ def run():
     df["ATM %"] = df["Stock"].map(atm_percent(chain, spot_map, set(df["Stock"])))
     if spread:
         df["Trade"] = trade_label(df)
+    df = add_company_info(df)
     show = order_columns(df.drop(columns=["ts"] + HIDDEN, errors="ignore"),
-                         ["Stock", "Spot", "Strike", "Type", "Expiry", "ROI %", "Trade", "OTM %", "ATM %", "Buy strike"])
+                         ["Stock", "Spot", "Strike", "Type", "Expiry", "ROI %", "Trade", "OTM %", "ATM %",
+                          "Result date", "Latest news", "News link", "Buy strike"])
 
     st.download_button(
         "Download as Excel",
@@ -424,6 +515,8 @@ def run():
             "OTM %": st.column_config.NumberColumn("OTM %", format="%.1f%%"),
             "ATM %": st.column_config.NumberColumn("ATM %", format="%.2f%%"),
             "Upfront margin/lot": st.column_config.NumberColumn("Upfront margin/lot", format="₹%d"),
+            "Latest news": st.column_config.TextColumn("Latest news", width="large"),
+            "News link": st.column_config.LinkColumn("News link", display_text="Open"),
         },
     )
     if spread:
@@ -572,8 +665,10 @@ def free_money():
         return
 
     df["Trade"] = trade_label(df)
+    df = add_company_info(df)
     show = order_columns(df.drop(columns=["ts"] + HIDDEN, errors="ignore"),
-                         ["Stock", "Spot", "Strike", "Type", "Expiry", "ROI %", "Trade", "Buy strike"])
+                         ["Stock", "Spot", "Strike", "Type", "Expiry", "ROI %", "Trade",
+                          "Result date", "Latest news", "News link", "Buy strike"])
     st.download_button(
         "Download as Excel",
         data=to_excel(show),
@@ -596,6 +691,8 @@ def free_money():
             "OTM %": st.column_config.NumberColumn("OTM %", format="%.1f%%"),
             "ATM %": st.column_config.NumberColumn("ATM %", format="%.2f%%"),
             "Upfront margin/lot": st.column_config.NumberColumn("Upfront margin/lot", format="₹%d"),
+            "Latest news": st.column_config.TextColumn("Latest news", width="large"),
+            "News link": st.column_config.LinkColumn("News link", display_text="Open"),
         },
     )
     st.caption(f"Scanned at {res['time'].strftime('%H:%M:%S')} IST. Sell the far strike at its bid, buy the near "
