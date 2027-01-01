@@ -1,5 +1,6 @@
 import json
 import time
+from html import escape
 from datetime import datetime, timedelta
 from http.cookiejar import CookieJar
 from io import BytesIO
@@ -203,7 +204,7 @@ def add_company_info(df):
         if sym not in news:
             return none_text
         when, text, _ = news[sym]
-        return f"{when:%d %b %H:%M} - {text[:160]}"
+        return f"{when:%d %b %H:%M} - {text}"
 
     def link(sym):
         # the filing itself if there is one, otherwise a news search for the stock
@@ -214,6 +215,25 @@ def add_company_info(df):
     df["Latest news"] = df["Stock"].map(summary)
     df["News link"] = df["Stock"].map(link)
     return df
+
+
+def news_panel(df):
+    """One line per stock below the table: hover (or click) a summary to read the full news."""
+    def safe(x):
+        return escape(str(x)).replace("$", "&#36;")
+
+    rows = []
+    for _, r in df.drop_duplicates("Stock").iterrows():
+        full = r["Latest news"]
+        short = full if len(full) <= 90 else full[:90].rstrip() + "..."
+        rows.append(
+            f'<tr><td><b>{safe(r["Stock"])}</b></td>'
+            f'<td><details><summary title="{safe(full)}">{safe(short)}</summary>{safe(full)}</details></td>'
+            f'<td><a href="{safe(r["News link"])}" target="_blank">Open</a></td></tr>')
+    st.subheader("Latest news")
+    st.caption("Hover over a summary to read it in full, or click it to keep it open.")
+    st.markdown('<table style="width:100%"><tr><th>Stock</th><th>Summary</th><th>Link</th></tr>'
+                + "".join(rows) + "</table>", unsafe_allow_html=True)
 
 
 def order_columns(df, lead):
@@ -519,6 +539,7 @@ def run():
             "News link": st.column_config.LinkColumn("News link", display_text="Open"),
         },
     )
+    news_panel(show)
     if spread:
         note = ("Spreads: sell the option at its bid, buy the other leg at its ask. "
                 "ROI = net credit / margin (Kite basket margin, hedge benefit applied).")
@@ -695,6 +716,7 @@ def free_money():
             "News link": st.column_config.LinkColumn("News link", display_text="Open"),
         },
     )
+    news_panel(show)
     st.caption(f"Scanned at {res['time'].strftime('%H:%M:%S')} IST. Sell the far strike at its bid, buy the near "
                "strike at its ask. Margin is Kite's basket margin with hedge benefit, cached for 3 minutes. "
                "Only the top pairs by profit at tradable lots get a margin lookup. "
